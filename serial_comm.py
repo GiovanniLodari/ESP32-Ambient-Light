@@ -11,6 +11,8 @@ import numpy as np
 from config import SERIAL_PORT, BAUD_RATE, LED_TOTAL
 
 LED_COUNT_QUERY = b'\x3f'  # deve corrispondere a LED_COUNT_QUERY nel firmware .ino
+LED_QUERY_TIMEOUT = 15.0
+LED_QUERY_INTERVAL = 0.25
 
 MAGIC = b'\x41\x64\x61\x6C'  # "Adal"
 
@@ -41,6 +43,8 @@ class SerialManager:
     def __init__(self):
         self.connesso = False
         self.porta = None
+        self.num_led_rilevati = None
+        self.verifica_led_in_corso = False
         # Serializza gli accessi alla porta: la scrittura dei colori arriva dal
         # thread di cattura (o dal tick GUI in modalità test), la query LED e
         # la riconnessione dal thread GUI.
@@ -49,15 +53,26 @@ class SerialManager:
 
     def _connetti(self, silenzioso: bool = False):
         try:
-            self.porta = serial.Serial(
-                SERIAL_PORT, BAUD_RATE,
+            porta = serial.Serial(
+                port=None, baudrate=BAUD_RATE,
                 timeout=0,
                 write_timeout=0.05,
-                dsrdtr=False,   # Disabilita DTR: evita il reset dell'ESP32
-                rtscts=False    # Disabilita RTS: evita il reset dell'ESP32
+                dsrdtr=False,
+                rtscts=False,
             )
-            self.porta.dtr = False
-            self.porta.rts = False
+            # Imposta i livelli prima di aprire la porta, così pySerial
+            # li usa già durante l'apertura.
+            porta.dtr = False
+            porta.rts = False
+            porta.port = SERIAL_PORT
+            porta.open()
+            self.porta = porta
+            adesso = time.monotonic()
+            self._scadenza_query = adesso + LED_QUERY_TIMEOUT
+            self._prossima_query = adesso
+            self._risposta_led = b''
+            self.num_led_rilevati = None
+            self.verifica_led_in_corso = True
             self.connesso = True
             print(f"[Seriale] Connesso a {SERIAL_PORT} @ {BAUD_RATE} baud")
         except serial.SerialException as e:
@@ -71,6 +86,8 @@ class SerialManager:
         """Chiamare con la porta in errore: chiude l'handle così che
         riconnetti() possa riaprirla."""
         self.connesso = False
+        self.verifica_led_in_corso = False
+        self.num_led_rilevati = None
         try:
             if self.porta is not None:
                 self.porta.close()
@@ -105,7 +122,7 @@ class SerialManager:
         if not self._lock.acquire(blocking=False):
             return False
         try:
-            porta = self.porta   # copia locale: buffer_libero() può azzerarla
+            porta = self.porta
             if not self.connesso or porta is None:
                 return False
             porta.write(self._costruisci_pacchetto(colori))
@@ -127,47 +144,53 @@ class SerialManager:
 
     def buffer_libero(self) -> bool:
         """True se il buffer TX è vuoto — evita accumulo di pacchetti in ritardo."""
-        porta = self.porta
-        if not self.connesso or porta is None:
+        if not self._lock.acquire(blocking=False):
             return False
         try:
-            return porta.out_waiting == 0
-        except Exception:
-            # out_waiting fallisce quando il dispositivo sparisce: senza
-            # questo la porta resterebbe "connessa" per sempre.
+            if self.connesso:
+                return self.porta.out_waiting == 0
+        except serial.SerialException:
             self._segna_disconnesso()
-            return False
+        finally:
+            self._lock.release()
+        return False
 
-    def interroga_num_led(self, timeout: float = 1.0) -> int | None:
-        """Chiede al firmware quanti LED ha configurati (LED_COUNT nel .ino),
-        per verificare che config.LED_TOTAL sia allineato al firmware
-        realmente caricato. None se non risponde in tempo (firmware più
-        vecchio senza questo comando, o porta non connessa)."""
-        if not self.connesso or self.porta is None:
-            return None
+    def aggiorna_verifica_led(self):
+        """Fa avanzare la query senza sospendere l'invio dei frame colore."""
         with self._lock:
+            if not self.verifica_led_in_corso:
+                return
             try:
-                self.porta.reset_input_buffer()
-                self.porta.write(LED_COUNT_QUERY)
-                deadline = time.time() + timeout
-                buf = b''
-                while time.time() < deadline and len(buf) < 5:
-                    chunk = self.porta.read(5 - len(buf))
-                    if chunk:
-                        buf += chunk
-                    else:
-                        time.sleep(0.01)
-                if len(buf) == 5 and buf[:3] == b'LED':
-                    return (buf[3] << 8) | buf[4]
-                return None
+                dati = self._risposta_led + self.porta.read(4096)
+                inizio = dati.find(b'LED')
+                if 0 <= inizio <= len(dati) - 5:
+                    conteggio = int.from_bytes(dati[inizio + 3:inizio + 5], 'big')
+                    if conteggio > 0:
+                        self.num_led_rilevati = conteggio
+                        self.verifica_led_in_corso = False
+                        return
+                    dati = dati[inizio + 5:]
+                self._risposta_led = dati[-4:]
+
+                adesso = time.monotonic()
+                if adesso >= self._scadenza_query:
+                    self.verifica_led_in_corso = False
+                elif adesso >= self._prossima_query:
+                    self._prossima_query = adesso + LED_QUERY_INTERVAL
+                    self.porta.write(LED_COUNT_QUERY)
+            except serial.SerialTimeoutException:
+                pass  # Il timer riprova al prossimo intervallo.
             except serial.SerialException:
-                return None
+                self._segna_disconnesso()
 
     def chiudi(self):
-        if self.porta and self.porta.is_open:
-            self.porta.close()
-            print("[Seriale] Porta chiusa.")
+        with self._lock:
+            if self.porta and self.porta.is_open:
+                self._segna_disconnesso()
+                print("[Seriale] Porta chiusa.")
 
     @property
     def stato(self) -> str:
+        if self.verifica_led_in_corso:
+            return f"Connesso ({SERIAL_PORT}) · verifica LED"
         return f"Connesso ({SERIAL_PORT})" if self.connesso else "Disconnesso (solo preview)"

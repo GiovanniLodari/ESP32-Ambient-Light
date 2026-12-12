@@ -2,6 +2,7 @@
 # main.py - Controller principale Ambilight ESP32
 # =============================================================================
 
+import signal
 import sys
 import time
 
@@ -27,12 +28,12 @@ presets.calibrazione_applica_a_config()
 
 import app_detect
 from gpu_monitor import VRAMMonitor
-from utils import ScreenProcessor
 from serial_comm import SerialManager
 from ui import FinestraAmbilight, ACCENT
 
 APP_POLL_MS = 1500  # intervallo di controllo del processo in primo piano
 SERIAL_RETRY_MS = 2000  # intervallo di riconnessione se la seriale è caduta
+LED_QUERY_POLL_MS = 50
 
 COLORI_TEST = {
     "top":    (180, 0,   0  ),
@@ -46,6 +47,9 @@ class ControllerAmbilight:
 
     def __init__(self):
         self.app = QApplication(sys.argv)
+        # dxcam imposta la modalità DPI all'importazione. Qt deve inizializzarla prima.
+        from utils import ScreenProcessor
+
         # Lo stile nativo di Windows ("windowsvista") disegna certi elementi
         # (popup dei combobox, hover, checkbox) con i colori di sistema anche
         # in presenza di un QSS. "Fusion" è disegnato interamente da Qt e
@@ -81,7 +85,6 @@ class ControllerAmbilight:
 
         self.seriale = SerialManager()
         self.processor.set_seriale(self.seriale)
-        self._verifica_num_led()
 
         self.finestra = FinestraAmbilight(stato_seriale=self.seriale.stato)
 
@@ -140,6 +143,11 @@ class ControllerAmbilight:
         self.serial_timer = QTimer()
         self.serial_timer.timeout.connect(self._riprova_seriale)
         self.serial_timer.start(SERIAL_RETRY_MS)
+
+        self.led_query_timer = QTimer()
+        self.led_query_timer.timeout.connect(self._verifica_num_led)
+        if self.seriale.connesso:
+            self.led_query_timer.start(LED_QUERY_POLL_MS)
 
         # L'anteprima disegna le aree di campionamento reali e le barre rilevate
         self.finestra.tab_impostazioni.anteprima.sorgente_geometria = self.processor.geometria_aree
@@ -272,14 +280,15 @@ class ControllerAmbilight:
         self.finestra.tab_impostazioni.aggiorna_lista_preset(presets.nomi())
 
     def _verifica_num_led(self):
-        """Chiede al firmware quanti LED ha configurati e segnala se non
-        corrisponde a config.LED_TOTAL — es. hai cambiato la lunghezza della
-        strip ma non aggiornato LED_TOP/BOTTOM/LEFT/RIGHT in config.py."""
-        rilevati = self.seriale.interroga_num_led()
+        self.seriale.aggiorna_verifica_led()
+        if self.seriale.verifica_led_in_corso:
+            return
+        self.led_query_timer.stop()
+        rilevati = self.seriale.num_led_rilevati
         if rilevati is None:
             if self.seriale.connesso:
-                print("[Seriale] Firmware non risponde alla query LED "
-                      "(versione precedente senza questo comando?)")
+                print("[Seriale] Conteggio LED non verificato. "
+                      f"Continuo con i {config.LED_TOTAL} LED configurati.")
             return
         if rilevati != config.LED_TOTAL:
             print(f"[Seriale] ATTENZIONE: il firmware ha {rilevati} LED configurati, "
@@ -292,7 +301,7 @@ class ControllerAmbilight:
         if self.seriale.connesso:
             return
         if self.seriale.riconnetti():
-            self._verifica_num_led()
+            self.led_query_timer.start(LED_QUERY_POLL_MS)
 
     # =========================================================================
     # System tray
@@ -468,16 +477,20 @@ class ControllerAmbilight:
     # =========================================================================
 
     def esegui(self):
-        codice = self.app.exec()
-        self.timer.stop()
-        self.app_timer.stop()
-        self.serial_timer.stop()
-        self._vram.stop()
-        if self._tray is not None:
-            self._tray.hide()
-        self.processor.stop()
-        self.seriale.chiudi()
-        return codice
+        gestore_precedente = signal.signal(signal.SIGINT, lambda *_: self.app.quit())
+        try:
+            return self.app.exec()
+        finally:
+            signal.signal(signal.SIGINT, gestore_precedente)
+            self.timer.stop()
+            self.app_timer.stop()
+            self.serial_timer.stop()
+            self.led_query_timer.stop()
+            self._vram.stop()
+            if self._tray is not None:
+                self._tray.hide()
+            self.processor.stop()
+            self.seriale.chiudi()
 
 
 def main():

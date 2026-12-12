@@ -21,7 +21,7 @@ BAUD_RATE   = 460800  # 115200 limita a 62fps — NON cambiare
 #   "aree"      = ogni LED ha un proprio rettangolo sottile a filo bordo
 #                 (AREA_*), media di TUTTI i suoi pixel (vedi
 #                 _campiona_aree in utils.py)
-SAMPLING_MODE = "originale"
+SAMPLING_MODE = "aree"
 AREA_DEPTH_H    = 0.08   # altezza delle bande sopra/sotto (frazione dello schermo)
 AREA_DEPTH_V    = 0.05   # larghezza delle bande laterali
 AREA_OVERLAP    = 0.0    # sovrapposizione tra LED adiacenti (frazione della lunghezza del lato)
@@ -31,8 +31,8 @@ AREA_EDGE_GAP   = 0.0    # spazio non campionato agli estremi di ogni lato
 #   "quadrato" = ogni LED campiona un quadrato di lato fisso AREA_TILE, centrato
 #                sul suo tratto e a filo bordo (indipendente dal passo dei LED:
 #                più piccolo = più dettaglio locale, ma lascia zone non campionate)
-AREA_FORMA      = "segmento"
-AREA_TILE       = 0.08   # lato del quadrato, in frazione dell'altezza dello schermo
+AREA_FORMA      = "quadrato"
+AREA_TILE       = 0.10  # lato del quadrato, in frazione dell'altezza dello schermo
 
 SAMPLE_DEPTH_RATIO  = 0.20
 SAMPLE_DEPTH_MIN    = 40

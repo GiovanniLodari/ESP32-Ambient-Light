@@ -3,6 +3,7 @@ import time
 import numpy as np
 import mss
 import config
+import os
 from config import LED_TOP, LED_BOTTOM, LED_LEFT, LED_RIGHT, LED_TOTAL
 
 try:
@@ -585,13 +586,31 @@ class ScreenProcessor:
             # misurato ~2.6x più costoso. Convertiamo noi stessi in RGB dentro
             # _calcola(), ma DOPO il downsample: sulla miniatura 256x144 il
             # riordino costa quasi zero (100x meno pixel da toccare).
-            c = dxcam.create(device_idx=0, output_idx=config.MONITOR_INDEX,
-                            output_color="BGRA", max_buffer_len=2)
-            c.start(target_fps=target_fps_cam, video_mode=True)
+            os.environ["DXCAM_WINRT_BORDER_REQUIRED"] = "0"
+
+            c = dxcam.create(
+                device_idx=0,
+                output_idx=config.MONITOR_INDEX,
+                output_color="BGRA",
+                max_buffer_len=2,
+                backend="winrt",
+            )
+            try:
+                c.start(target_fps=target_fps_cam, video_mode=True)
+            except Exception:
+                c.release()
+                raise
             return c
 
+        cam = None
+        sct = None
         if _DXCAM_AVAILABLE:
-            cam = crea_cam()
+            try:
+                cam = crea_cam()
+            except Exception as e:
+                print(f"[Capture] Avvio dxcam fallito: {e}")
+
+        if cam is not None:
             get_frame = cam.get_latest_frame
             self._cam = cam
             print(f"[Capture] dxcam GPU — buffer=2, target_fps={target_fps_cam or 'scoperto'}")
@@ -609,16 +628,16 @@ class ScreenProcessor:
         none_da   = None          # timestamp del primo None consecutivo
 
         while not self._stop.is_set():
-            _t = time.perf_counter()
+            _t_frame = time.perf_counter()
             try:
                 frame = get_frame()
             except Exception:
                 frame = None
-            t_capture += time.perf_counter() - _t
+            t_capture += time.perf_counter() - _t_frame
 
             if frame is None:
                 # dxcam: se restiamo a secco troppo a lungo la camera è morta → ricrea
-                if _DXCAM_AVAILABLE:
+                if cam is not None:
                     now = time.perf_counter()
                     if none_da is None:
                         none_da = now
@@ -637,7 +656,7 @@ class ScreenProcessor:
                             print(f"[Capture] ricreazione fallita: {e}")
                             time.sleep(1.0)
                         none_da = None
-                time.sleep(0.002)
+                self._stop.wait(0.01)
                 continue
 
             none_da = None
@@ -679,9 +698,14 @@ class ScreenProcessor:
                 profile_n = 0
                 t0        = time.perf_counter()
 
+            if sct is not None and target_fps_cam > 0:
+                self._stop.wait(max(0, 1 / target_fps_cam - (time.perf_counter() - _t_frame)))
+
         if _DXCAM_AVAILABLE and getattr(self, "_cam", None):
             try: self._cam.stop()
             except Exception: pass
+        if sct is not None:
+            sct.close()
         try:
             import ctypes; ctypes.windll.winmm.timeEndPeriod(1)
         except Exception:
